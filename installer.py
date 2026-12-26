@@ -50,15 +50,28 @@ def read_file(path):
     return path.read_bytes()
 
 
+def extension_roots():
+    home = Path.home()
+    desktops = {home / ".vscode", home / ".vscode-insiders"}
+    servers = {home / ".vscode-server", home / ".vscode-server-insiders"}
+    if os.getenv("VSCODE_AGENT_FOLDER"):
+        servers.add(Path(os.environ["VSCODE_AGENT_FOLDER"]).expanduser())
+    return desktops, servers
+
+
+def is_desktop_server_pair(candidates):
+    if len(candidates) != 2:
+        return False
+    desktops, servers = extension_roots()
+    roots = {directory.parent.parent for directory in candidates}
+    return len(roots & (desktops - servers)) == 1 and len(roots & (servers - desktops)) == 1
+
+
 def discover():
     """Prefer VS Code's installed-extension index over leftover directories."""
-    home = Path.home()
-    folders = [home / name for name in (".vscode-server", ".vscode-server-insiders",
-                                         ".vscode", ".vscode-insiders")]
-    if os.getenv("VSCODE_AGENT_FOLDER"):
-        folders.insert(0, Path(os.environ["VSCODE_AGENT_FOLDER"]).expanduser())
+    desktops, servers = extension_roots()
     found = set()
-    for folder in folders:
+    for folder in desktops | servers:
         base = folder / "extensions"
         candidates = {p for p in base.glob("openai.chatgpt-*") if (p / "package.json").is_file()}
         index = base / "extensions.json"
@@ -120,15 +133,19 @@ def replace(path, expected, new):
     ensure(read_file(path) == new, "Could not verify the updated file. Check the backup.")
 
 
+def extension_version(root):
+    meta = json.loads(read_file(root / "package.json"))
+    ensure(isinstance(meta, dict) and meta.get("name") == "chatgpt"
+           and meta.get("publisher") == "openai"
+           and meta.get("main") in ("out/extension.js", "./out/extension.js"),
+           "The directory does not contain a supported OpenAI Codex extension.")
+    return str(meta.get("version", "unknown"))
+
+
 class Extension:
     def __init__(self, directory):
         root = Path(directory).expanduser().resolve(strict=True)
-        meta = json.loads(read_file(root / "package.json"))
-        ensure(isinstance(meta, dict) and meta.get("name") == "chatgpt"
-               and meta.get("publisher") == "openai"
-               and meta.get("main") in ("out/extension.js", "./out/extension.js"),
-               "The directory does not contain a supported OpenAI Codex extension.")
-        self.version = str(meta.get("version", "unknown"))
+        self.version = extension_version(root)
         self.target = root / "out" / "extension.js"
         ensure(self.target.resolve() == self.target,
                "The extension entry point must not use symlinks.")

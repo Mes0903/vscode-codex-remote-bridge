@@ -1,12 +1,14 @@
 # VS Code Codex Remote Bridge
 
-Keep VS Code open on your Linux machine and pick up the same Codex conversation on your phone when you leave. The bridge connects the VS Code sidebar to the Codex service your phone already uses.
-
 > This is an unofficial tool. Consider the risks before installing it. The codebase is small, so you can review it yourself or ask your coding agent to check it.
 
-The installer backs up `out/extension.js` in the version of the VS Code Codex extension (`openai.chatgpt`) you select, then changes how the extension launches Codex by default. This affects every VS Code window that uses that extension version under your Linux account.
+This bridge lets the VS Code sidebar on Linux and the ChatGPT app on your phone share one Codex background service. You can leave VS Code open and continue the same conversation on your phone when you step away.
 
-If you've set `chatgpt.cliExecutable`, the extension will keep using that executable. Clear the setting to use the bridge.
+![VS Code Server and VS Code desktop each use a bridge on the Linux host. The phone connects to the same Codex service through remote control.](assets/architecture-en.svg)
+
+Install the bridge only on the Linux **host** that runs the Codex extension. If you connect from another computer (the **client**) over Remote - SSH, you don't need to install the bridge on the client. For each selected copy of the Codex extension (`openai.chatgpt`), the installer backs up and patches `out/extension.js` to change the default launch path. This affects every VS Code window that uses that copy.
+
+Run `status`, `install`, and `restore` on the host. If the tool finds only one copy of the Codex extension, it uses that copy automatically. If it finds several, the interactive menu lists each copy's type, version, and path. You can select one, several, or all of them.
 
 VS Code usually installs each extension version in a separate directory. After an update, the new version may start Codex without the bridge.
 
@@ -15,7 +17,7 @@ openai.chatgpt-26.1215.61830/  ← Bridge installed
 openai.chatgpt-26.1220.12345/  ← New version after an update (example)
 ```
 
-If the new version uses the original launcher, your phone may report that the session is already in use. After an update, run the first command below from the repository root. If the installer lists multiple versions, select the one VS Code is using.
+The new version uses the original launcher, so the session may appear to be in use again. After an update, run the first command below from the repository root on the host. The installer verifies and skips copies that already have the bridge patch. It patches only the remaining copies you select.
 
 ```sh
 python3 manage.py install --dry-run
@@ -24,7 +26,7 @@ python3 manage.py install
 
 The first command checks compatibility without changing the extension. The installer uses regular expressions to find where the extension selects the Codex executable. It checks the launch arguments and uses Node.js to validate the syntax of the proposed JavaScript changes. It stops if it finds zero or multiple matches, the arguments differ, or the syntax check fails.
 
-Once you see `Dry run passed. No files were written.`, run the second command and select the same extension version. Wait for any active tasks to finish, run `Developer: Reload Window` in VS Code, then check that you can resume the conversation on your phone.
+Once you see `Dry run passed. No files were written.`, run the second command. Wait for active tasks to finish, then restart VS Code or run `Developer: Reload Window` in each affected window. Check that you can open the same conversation on your phone while it's still open in both the desktop and Remote - SSH windows.
 
 ## Set up another host
 
@@ -50,13 +52,18 @@ You'll need Python 3.11 or later, Node.js, the `openai.chatgpt` extension for VS
    - Select **2. Check the Codex connection**. The message `Local Codex service reached. Remote control is connected.` confirms that the host is connected to the remote control service. You'll test the handoff to your phone in step 4.
    - Run `python3 manage.py` again and select **3. Install the bridge**.
      - If the installer can't find the extension, Node.js, or the Codex data directory, enter the requested path when prompted.
-     - If it finds multiple extension versions, enter the number next to the version you want or select **Enter a different path** to specify the directory yourself.
+     - If the extension list appears, choose which copies to patch:
+       - `1`: Select all copies (recommended).
+       - `2`: Enter a different extension directory.
+       - `3`: Select the first copy.
+       - `3,4` or `3 4`: Select the first two copies.
+       - Press Enter without a selection to cancel.
      - Review the extension version, target directory, and backup location. Enter `y` at the `Continue? [y/N]` prompt to install.
    - Run `python3 manage.py` again and select **1. Show installation status**. The message `Bridge installed. Original backup verified.` confirms that the installed files and backup passed verification.
 
 3. Wait for active tasks to finish, then run `Developer: Reload Window` from the VS Code Command Palette. Reload any other windows still using the old service once their tasks finish.
 
-4. Open a saved conversation in the sidebar and leave the window open. On your phone, select the same host and conversation. Send a test message and check that it appears on both devices.
+4. Open a saved conversation in the VS Code sidebar and leave the window open. If you use both the host desktop and Remote - SSH, open the same conversation in both windows. On your phone, select the same host and conversation, then send a test message. Check that the message appears on your phone and in each open window.
 
 ## Restore the original launcher
 
@@ -111,6 +118,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
   - Each installation gets its own subdirectory. Keep these directories and leave backups out of Git.
 
 - `--backup-dir` points to a backup you've moved (`restore`).
+  - Each backup applies to one extension, so this option disables multiple selection.
   - Choose the private directory for that installation. It must contain `extension.js.original` and `manifest.json`.
 
 - `--codex-home` selects the Codex data directory (`check`, `install`).
@@ -122,7 +130,10 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 - `--non-interactive` skips prompts and confirmations (all commands).
   - The tool automatically uses this mode when standard input isn't a terminal.
   - If you omit the command in this mode, the tool runs `status`.
-  - If the tool finds no extension or multiple candidates, use `--extension-dir` to select the target.
+  - Unless you specify `--extension-dir`, the tool searches for Codex extensions on the host:
+    - If it finds only one copy, it uses that copy.
+    - If it finds exactly one desktop copy and one VS Code Server copy, and you haven't specified `--backup-dir`, it handles both automatically. In interactive mode, you choose from a menu instead.
+    - In all other cases, use `--extension-dir` to specify the extension directory.
   - With the default Codex data directory, you can install the bridge while the service is offline. Start the service before reloading the VS Code window.
 
 ### After installation
@@ -132,11 +143,15 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 ## How it works and current limitations
 
-When two Codex services try to write to the same conversation, Codex's [single-writer mechanism](https://github.com/openai/codex/pull/34986) can cause one client to report that the conversation is already in use. The bridge forwards JSONL messages from the sidebar to the existing Codex service over a Unix socket. That service handles writes for both clients.
+When two Codex services try to write to the same conversation, Codex's [single-writer mechanism](https://github.com/openai/codex/pull/34986) can cause one client to report that the conversation is already in use. The bridge forwards JSONL messages from the sidebar to the existing Codex service over a Unix socket. That service handles writes for all connected clients.
 
 - The bridge currently supports Linux only. It uses `SO_PEERCRED` to verify that the local service runs under your account. Each message is limited to 32 MiB.
 - If the sidebar can't connect after a reboot, run `codex remote-control start`, then `python3 manage.py check`, and reload the window. The bridge never starts a second service on its own.
-- If the sidebar still reports that the conversation is in use, check for windows you haven't reloaded and check the `chatgpt.cliExecutable` setting. An explicitly configured executable takes precedence over the bridge.
+- If the sidebar still reports that the conversation is in use, check for windows you haven't reloaded and review the [host and client executable settings](#host-and-client-executable-settings).
+
+> **Note:** The single-writer rule limits which background service can write to a conversation. It doesn't prevent multiple clients from sending messages at the same time. The bridge can't guarantee that messages from different clients will reach Codex in the order you sent them.
+>
+> For example, if you send “Change the code” from VS Code and immediately send “Test the changes” from your phone, Codex might receive the test request first. The bridge is designed for switching between devices. We recommend sending messages from one device at a time.
 
 ## Tests
 
@@ -152,7 +167,7 @@ python3 -B -m unittest discover -s tests -v
 
 You can run these tests without the Codex CLI. With `CODEX_TEST_BIN` unset, `OK (skipped=1)` means the tests passed and only the integration test below was skipped.
 
-### Also test sharing a conversation across two clients
+### Test sharing a conversation across three clients
 
 If you've installed the standalone Codex CLI, this command locates `codex` and runs both the tests above and the integration test.
 
@@ -160,10 +175,24 @@ If you've installed the standalone Codex CLI, this command locates `codex` and r
 CODEX_TEST_BIN="$(command -v codex)" python3 -B -m unittest discover -s tests -v
 ```
 
-The integration test starts an isolated Codex service in a temporary directory. Two local connections simulate a computer and a phone sharing a conversation.
+The integration test starts an isolated Codex service in a temporary directory. Two bridge processes simulate desktop and Remote - SSH windows. A third connection goes directly to the service to simulate the phone. This does not exercise SSH or the mobile remote control network.
 
-1. The phone opens the same conversation while the computer keeps it open.
-2. The phone renames the conversation, and the computer reads the new name.
+1. The phone opens the same conversation while both windows keep it open.
+2. The phone renames the conversation, and both windows read the new name.
 3. The phone disconnects. The computer renames the conversation again. When the phone reconnects, it resumes the same conversation and reads the latest name.
 
 The test requires no physical phone. It runs without using your account, changing your existing conversations, or calling an AI model. If you see `OK` with no `skipped` count, the integration test passed too. If you still see `skipped=1`, run `command -v codex` and check that it prints the absolute path to the Codex executable.
+
+## Host and client executable settings
+
+The Codex extension gives `chatgpt.cliExecutable` precedence over the bridge. Even if `python3 manage.py status` confirms that the bridge is installed, the sidebar may still be using a different executable.
+
+Check that `chatgpt.cliExecutable` is unset in the VS Code user settings file (`settings.json`) on the appropriate computer:
+
+- **VS Code on the host:** Check the host's user settings.
+- **Remote - SSH:** Check the client's user settings.
+- **Both:** Check the user settings on both computers.
+
+If you've set `chatgpt.cliExecutable`, remove or comment out that entry, then reload the affected VS Code windows.
+
+The client applies this setting to other hosts too. For example, if you set it to `"codex"`, the extension may find a different Codex CLI on a host's `PATH` instead of using its bundled version, even if that host has no bridge. An incompatible CLI can prevent the sidebar from starting.

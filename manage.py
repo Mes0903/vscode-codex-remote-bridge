@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,9 @@ if sys.version_info < (3, 11) or sys.platform != "linux":
     sys.exit("Use Python 3.11 or later on the Linux host running the VS Code extension.")
 
 import vscode_codex_remote_bridge as bridge
-from installer import BACKUP, Error, Extension, discover
+from installer import (
+    BACKUP, Error, Extension, discover, extension_roots, extension_version, is_desktop_server_pair,
+)
 
 
 ACTIONS = {
@@ -78,27 +81,68 @@ def ask_path(prompt, optional=False):
     return Path(value).expanduser().absolute()
 
 
-def choose_extension(args):
+def select_targets(candidates, single):
+    desktops, servers = extension_roots()
+    custom = 1 if single else 2
+    choices = {str(number): path for number, path in enumerate(candidates, custom + 1)}
+    print("Codex extensions on this host:")
+    if single:
+        print("  --backup-dir applies to one extension only.")
+    else:
+        print("  1. All extensions")
+    print(f"  {custom}. Enter a different path")
+    for number, path in choices.items():
+        root = path.parent.parent
+        label = "VS Code"
+        if root in desktops:
+            label = "VS Code desktop"
+        elif root in servers:
+            label = "VS Code Server"
+        if root.name in (".vscode-insiders", ".vscode-server-insiders"):
+            label += " (Insiders)"
+        try:
+            version = extension_version(path)
+        except (Error, OSError, ValueError):
+            version = "unknown"
+        print(f"  {number}. {label}  |  Codex {version}\n     {path}")
+    prompt = "Select one number" if single else "Select numbers (e.g. 3,4 or 3 4)"
+    while True:
+        choice = input(f"{prompt}, or press Enter to cancel: ").strip()
+        if not choice:
+            raise KeyboardInterrupt
+        if choice == str(custom):
+            return []
+        if choice == "1" and not single:
+            return candidates
+        numbers = re.split(r"\s*,\s*|\s+", choice)
+        if all(number in choices for number in numbers) and (not single or len(numbers) == 1):
+            return [choices[number] for number in dict.fromkeys(numbers)]
+        print("Choose one number." if single else "Select extension numbers, or choose all or a custom path separately.")
+
+
+def choose_extensions(args):
     path = args.extension_dir
     if not path:
         candidates = discover()
         if len(candidates) == 1:
             path = candidates[0]
         elif candidates:
-            print("Found multiple Codex extensions. Choose one.")
-            for i, entry in enumerate(candidates, 1):
-                print(f"  {i}. {entry}")
             if args.interactive:
-                print(f"  {len(candidates) + 1}. Enter a different path")
-                index = select_number(len(candidates) + 1)
-                if index < len(candidates):
-                    path = candidates[index]
+                selected = select_targets(candidates, single=bool(args.backup_dir))
+                if selected:
+                    return [Extension(directory) for directory in selected]
+            elif not args.backup_dir and is_desktop_server_pair(candidates):
+                return [Extension(directory) for directory in candidates]
+            else:
+                print("Found multiple Codex extensions. Choose one with --extension-dir:")
+                for entry in candidates:
+                    print(f"  {entry}")
         else:
             print("No registered Codex extension found.")
     while True:
         if path:
             try:
-                return Extension(path)
+                return [Extension(path)]
             except (Error, OSError, ValueError) as exc:
                 if not args.interactive:
                     raise
@@ -154,53 +198,60 @@ def confirm(args):
             raise KeyboardInterrupt
 
 
+def backup_directory(args, ext):
+    directory = args.backup_dir
+    while True:
+        try:
+            ext.original(directory)
+            return directory
+        except FileNotFoundError:
+            if not args.interactive:
+                raise Error(f"Missing backup for {ext.target}. Specify --extension-dir and --backup-dir.")
+            directory = ask_path(f"Backup missing for {ext.target}. Enter the backup directory: ")
+
+
 def main():
     args = parse_args()
     if args.action == "check":
         codex_home(args, probe=True)
         return
-    ext = choose_extension(args)
-    print(f"Codex {ext.version}  {ext.target.parent.parent}")
-    if ext.path:
-        print(f"Bridge  {ext.path}")
-        print(f"Original backup  {ext.path.parent / BACKUP}")
-    if args.action == "status":
+    pending = []
+    for ext in choose_extensions(args):
+        print(f"Codex {ext.version}  {ext.target.parent.parent}")
         if ext.path:
-            ext.verify()
-            print("Bridge installed. Original backup verified.")
+            print(f"Bridge  {ext.path}")
+            print(f"Original backup  {ext.path.parent / BACKUP}")
+            if args.action == "restore":
+                pending.append(ext)
+            else:
+                ext.verify()
+                print("Bridge installed. Original backup verified.")
         else:
             print("The extension is using its original launcher.")
+            if args.action == "install":
+                pending.append(ext)
+    if not pending:
         return
+
     if args.action == "install":
-        if ext.path:
-            ext.verify()
-            print("Bridge already installed. To update it, run 'restore' first.")
-            return
         node = find_node(args)
         home = codex_home(args, probe=False)
         data_home = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share")
         base = args.data_dir or data_home / bridge.PROJECT_NAME
         print(f"Bridge and backup directory  {base.expanduser().resolve()}")
-        print("Installation changes out/extension.js for every VS Code window using this extension version.")
-        confirm(args)
-        ext.install(base, node, home, dry_run=args.dry_run)
+        print("Installation changes out/extension.js for every window using the selected extensions.")
+        for ext in pending:
+            ext.install(base, node, home, dry_run=True)
+        if not args.dry_run:
+            confirm(args)
+            for ext in pending:
+                ext.install(base, node, home)
     else:
-        if not ext.path:
-            print("The original launcher is already in place. Nothing to restore.")
-            return
-        directory = args.backup_dir
-        while True:
-            try:
-                ext.original(directory)
-                break
-            except FileNotFoundError:
-                if not args.interactive:
-                    raise Error("Original backup not found. Use --backup-dir to specify its directory.")
-                directory = ask_path("Backup not found. Enter the directory containing the original backup: ")
-        if directory:
-            print(f"Using the backup in {directory.expanduser().absolute()}")
-        confirm(args)
-        ext.restore(directory, dry_run=args.dry_run)
+        backups = [(ext, backup_directory(args, ext)) for ext in pending]
+        if not args.dry_run:
+            confirm(args)
+            for ext, directory in backups:
+                ext.restore(directory)
     if args.dry_run:
         print("Dry run passed. No files were written.")
     else:

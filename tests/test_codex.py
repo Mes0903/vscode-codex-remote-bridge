@@ -9,6 +9,8 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import vscode_codex_remote_bridge as bridge
+
 
 CODEX = os.environ.get("CODEX_TEST_BIN", "")
 BRIDGE = Path(__file__).resolve().parents[1] / "vscode_codex_remote_bridge.py"
@@ -62,33 +64,49 @@ class CodexIntegration(unittest.IsolatedAsyncioTestCase):
                 await proc.communicate()
                 raise
 
+    async def initialize(self, send, receive):
+        ids = itertools.count(1)
+
+        async def rpc(method, **params):
+            request = {"id": next(ids), "method": method, "params": params}
+            async with asyncio.timeout(15):
+                await send(json.dumps(request).encode())
+                while True:
+                    line = await receive()
+                    self.assertTrue(line, f"connection closed during {method}")
+                    reply = json.loads(line)
+                    if reply.get("id") == request["id"] and "method" not in reply:
+                        self.assertNotIn("error", reply, f"{method}: {reply.get('error')}")
+                        return reply["result"]
+
+        await rpc("initialize", clientInfo={"name": "bridge_test", "version": "1.0"},
+                  capabilities={"experimentalApi": True})
+        await send(b'{"method":"initialized"}')
+        return rpc
+
     @asynccontextmanager
     async def client(self):
         async with self.process(sys.executable, "-ISB", BRIDGE, *FLAGS, editor=True) as proc:
-            ids = itertools.count(1)
+            async def send(data):
+                proc.stdin.write(data + b"\n")
+                await proc.stdin.drain()
 
-            async def rpc(method, **params):
-                request = {"id": next(ids), "method": method, "params": params}
-                async with asyncio.timeout(15):
-                    proc.stdin.write((json.dumps(request) + "\n").encode())
-                    await proc.stdin.drain()
-                    while True:
-                        line = await proc.stdout.readline()
-                        self.assertTrue(line, f"bridge closed during {method}")
-                        reply = json.loads(line)
-                        if reply.get("id") == request["id"] and "method" not in reply:
-                            self.assertNotIn("error", reply, f"{method}: {reply.get('error')}")
-                            return reply["result"]
-
-            await rpc("initialize", clientInfo={"name": "bridge_test", "version": "1.0"},
-                      capabilities={"experimentalApi": True})
-            proc.stdin.write(b'{"method":"initialized"}\n')
-            await proc.stdin.drain()
-            yield rpc
+            yield await self.initialize(send, proc.stdout.readline)
         self.assertEqual(proc.returncode, 0)
 
+    @asynccontextmanager
+    async def phone(self):
+        reader, writer = await bridge.connect(self.env["CODEX_HOME"])
+        try:
+            frames = bridge.messages(reader, writer)
+            yield await self.initialize(lambda data: bridge.send(writer, 1, data), frames.__anext__)
+            await bridge.send(writer, 8, b"\x03\xe8")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
     async def test_shared_thread_survives_reconnect(self):
-        async with self.client() as first:
+        async with self.client() as first, self.client() as remote:
             started = await first("thread/start", ephemeral=False, historyMode="paginated",
                                   cwd=self.home, sandbox="read-only", approvalPolicy="never")
             tid = started["thread"]["id"]
@@ -96,15 +114,18 @@ class CodexIntegration(unittest.IsolatedAsyncioTestCase):
                 "type": "message", "role": "user",
                 "content": [{"type": "input_text", "text": "offline test data"}],
             }])
-            async with self.client() as second:
+            await remote("thread/resume", threadId=tid, excludeTurns=True)
+            async with self.phone() as second:
                 resumed = await second("thread/resume", threadId=tid, excludeTurns=True)
                 self.assertEqual(resumed["thread"]["id"], tid)
                 await second("thread/name/set", threadId=tid, name="Shared test")
                 read = await first("thread/read", threadId=tid)
                 self.assertEqual(read["thread"]["name"], "Shared test")
+                read = await remote("thread/read", threadId=tid)
+                self.assertEqual(read["thread"]["name"], "Shared test")
 
-            await first("thread/name/set", threadId=tid, name="After disconnect")
-            async with self.client() as reconnected:
+            await remote("thread/name/set", threadId=tid, name="After disconnect")
+            async with self.phone() as reconnected:
                 resumed = await reconnected("thread/resume", threadId=tid, excludeTurns=True)
                 self.assertEqual(resumed["thread"]["name"], "After disconnect")
 

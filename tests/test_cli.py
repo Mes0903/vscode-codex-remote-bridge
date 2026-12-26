@@ -62,9 +62,111 @@ class MenuTests(unittest.TestCase):
         second = self.extension(".vscode-server/extensions/openai.chatgpt-2")
         with self.assertRaisesRegex(installer.Error, "--extension-dir"):
             self.cli(["install", "--non-interactive"])
-        self.cli(["status"], "0", "2")
+        self.cli(["status"], "0", "4")
         self.assertIn(str(second), self.log.getvalue().splitlines()[-2])
         self.assertEqual(installer.Extension(first).data, SOURCE)
+
+    def test_desktop_and_server_share_one_install_command(self):
+        desktop = self.extension(".vscode/extensions/openai.chatgpt-1")
+        server = self.extension(".vscode-server/extensions/openai.chatgpt-2")
+        install = ["install", "--node", sys.executable, "--non-interactive"]
+        self.cli([*install, "--dry-run"])
+        self.assertFalse(self.data_home.exists())
+        self.cli(install)
+        self.cli(["status", "--non-interactive"])
+        self.assertEqual(self.log.getvalue().count("Original backup verified."), 2)
+        original = installer.Extension(desktop).path
+        self.assertNotEqual(original, installer.Extension(server).path)
+        self.cli(["restore", "--extension-dir", str(server)], "y")
+        self.assertEqual(installer.Extension(server).data, SOURCE)
+        self.cli(install)
+        self.assertEqual(installer.Extension(desktop).path, original)
+        installer.Extension(server).verify()
+        self.cli(["restore", "--dry-run", "--non-interactive"])
+        installer.Extension(desktop).verify()
+        installer.Extension(server).verify()
+        self.cli(["restore"], "1", "y")
+        for root in (desktop, server):
+            self.assertEqual(installer.Extension(root).data, SOURCE)
+        self.assertFalse((self.home / ".config/Code/User/settings.json").exists())
+        self.assertFalse((self.home / ".profile").exists())
+
+    def test_interactive_pair_can_target_only_one(self):
+        desktop = self.extension(".vscode/extensions/openai.chatgpt-1")
+        server = self.extension(".vscode-server/extensions/openai.chatgpt-2")
+        self.cli(["install", "--node", sys.executable], "4", "", "y")
+        self.assertEqual(installer.Extension(desktop).data, SOURCE)
+        installer.Extension(server).verify()
+        self.assertIn("1. All extensions", self.log.getvalue())
+        self.assertIn("2. Enter a different path", self.log.getvalue())
+        self.assertIn("3. VS Code desktop", self.log.getvalue())
+        self.assertIn("4. VS Code Server", self.log.getvalue())
+
+    def test_multiple_targets_from_menu_and_partial_restore(self):
+        desktop = self.extension(".vscode/extensions/openai.chatgpt-1")
+        insiders = self.extension(".vscode-insiders/extensions/openai.chatgpt-1")
+        server = self.extension(".vscode-server/extensions/openai.chatgpt-2")
+        with patch.object(manage.shutil, "which", return_value=sys.executable):
+            self.cli([], "3", "3, 5, 3", "", "y")
+        installer.Extension(desktop).verify()
+        installer.Extension(server).verify()
+        self.assertEqual(installer.Extension(insiders).data, SOURCE)
+        self.cli(["install", "--node", sys.executable], "1", "", "y")
+        installer.Extension(insiders).verify()
+        self.cli(["restore"], "3 5", "y")
+        self.assertEqual(installer.Extension(desktop).data, SOURCE)
+        self.assertEqual(installer.Extension(server).data, SOURCE)
+        installer.Extension(insiders).verify()
+
+    def test_invalid_selection_then_cancel_does_not_install(self):
+        self.extension(".vscode/extensions/openai.chatgpt-1")
+        self.extension(".vscode-server/extensions/openai.chatgpt-2")
+        with self.assertRaises(KeyboardInterrupt):
+            self.cli(["install", "--node", sys.executable], "3,42", "3,no", "1,3", "2,4", "")
+        self.assertFalse(self.data_home.exists())
+
+    def test_custom_path_from_multiple_candidates(self):
+        self.extension(".vscode/extensions/openai.chatgpt-1")
+        self.extension(".vscode-server/extensions/openai.chatgpt-2")
+        custom = self.extension("custom")
+        self.cli(["status"], "2", str(custom))
+        self.assertIn(str(custom), self.log.getvalue())
+
+    def test_two_desktop_editions_require_selection(self):
+        self.extension(".vscode/extensions/openai.chatgpt-1")
+        self.extension(".vscode-insiders/extensions/openai.chatgpt-1")
+        with self.assertRaisesRegex(installer.Error, "--extension-dir"):
+            self.cli(["install", "--non-interactive"])
+
+    def test_moved_backup_requires_one_target(self):
+        desktop = self.extension(".vscode/extensions/openai.chatgpt-1")
+        server = self.extension(".vscode-server/extensions/openai.chatgpt-1")
+        self.cli(["install", "--node", sys.executable, "--non-interactive"])
+        moved = installer.Extension(server).path.parent.rename(self.home / "moved")
+        restore = ["restore", "--backup-dir", str(moved), "--non-interactive"]
+        with self.assertRaisesRegex(installer.Error, "--extension-dir"):
+            self.cli(restore)
+        self.cli(["restore", "--backup-dir", str(moved)], "2,3", "3", "y")
+        self.assertNotIn("All extensions", self.log.getvalue())
+        self.assertEqual(installer.Extension(server).data, SOURCE)
+        installer.Extension(desktop).verify()
+
+    def test_bad_second_target_blocks_both_changes(self):
+        desktop = self.extension(".vscode/extensions/openai.chatgpt-1")
+        server = self.extension(".vscode-server/extensions/openai.chatgpt-1")
+        target = server / "out/extension.js"
+        target.write_bytes(SOURCE.replace(b"--analytics-default-enabled", b"--unknown"))
+        install = ["install", "--node", sys.executable, "--non-interactive"]
+        with self.assertRaisesRegex(installer.Error, "unsupported launch arguments"):
+            self.cli(install)
+        self.assertFalse(self.data_home.exists())
+        self.assertEqual(installer.Extension(desktop).data, SOURCE)
+        target.write_bytes(SOURCE)
+        self.cli(install)
+        (installer.Extension(server).path.parent / installer.BACKUP).write_bytes(b"bad")
+        with self.assertRaises(installer.Error):
+            self.cli(["restore", "--non-interactive"])
+        installer.Extension(desktop).verify()
 
     def test_install_cancelled(self):
         root = self.extension(".vscode/extensions/openai.chatgpt-1")
