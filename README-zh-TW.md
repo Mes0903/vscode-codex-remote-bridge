@@ -8,7 +8,7 @@
 
 此工具只需要在 Bridge 的 Linux 主機（host）上安裝，工具會分別備份並修改 Codex 擴充套件（`openai.chatgpt`）的 `out/extension.js`，變更預設啟動路徑。 注意，使用該版擴充套件的所有視窗都會受到影響
 
-在 host 上執行 `status`、`install` 或 `restore` 時，若只找到一份 Codex 擴充套件，工具會直接使用該份。 若找到多份，互動選單會列出每份的類型、版本和路徑，讓你單選、複選或全選
+在 host 上執行 `status`、`install`、`enable` 或 `restore` 時，若只找到一份 Codex 擴充套件，工具會直接使用該份。 若找到多份，互動選單會列出每份的類型、版本和路徑，讓你單選、複選或全選
 
 因為不同版本通常會安裝在不同的目錄內，所以當 VS Code 的 Codex 擴充套件更新後，轉接功能可能會失效：
 
@@ -17,7 +17,7 @@ openai.chatgpt-26.1215.61830/  ← 已套用轉接
 openai.chatgpt-26.1220.12345/  ← 更新後的新版本（舉例）
 ```
 
-新版本會使用原本的啟動方式，所以可能再次出現 session 被占用的問題。 更新後，請在 host 的 repo 根目錄先執行第一行。 工具會驗證並略過已套用 Bridge 的擴充套件，並修改尚未套用 Bridge 的擴充套件：
+新版本會使用原本的啟動方式，所以可能再次出現 session 被占用的問題。 你可以[在擴充套件更新後自動套用轉接程式](#在擴充套件更新後自動套用轉接程式)，也可以每次更新後手動安裝。 若要手動安裝，請在 host 的 repo 根目錄先執行第一行。 工具會驗證並略過已套用 Bridge 的擴充套件，並修改尚未套用 Bridge 的擴充套件：
 
 ```sh
 python3 manage.py install --dry-run
@@ -27,6 +27,21 @@ python3 manage.py install
 第一行只會做檢查，工具會用正規表示式找出擴充套件選擇 Codex 執行檔的位置，核對啟動參數，再用 Node.js 檢查修改後的 JavaScript 語法。 如果找不到唯一符合的程式片段、啟動參數不符或語法檢查失敗，工具就會停止
 
 看到 `Dry run passed. No files were written.` 後，再執行第二行來安裝。 等目前的工作完成後，再重啟 VS Code，或藉由 `Developer: Reload Window` 來套用設定，並用手機確認一下是否可以同時三方開啟同一段對話
+
+## 在擴充套件更新後自動套用轉接程式
+
+這項功能預設關閉，主機須支援 `systemctl --user`。 如果你已經安裝了轉接程式，請在主機上執行以下指令，選擇要監控的擴充套件：
+
+```sh
+python3 manage.py enable
+python3 manage.py status
+```
+
+看到 `Auto-patch watcher: active` 後，請核對下方列出的路徑。 例如，只選 VS Code Server 時，工具就不會修改桌面版的擴充套件。 工具會透過 [systemd.path](https://www.freedesktop.org/software/systemd/man/latest/systemd.path.html) 監控所選目錄裡的 `extensions.json`，並在使用者的 systemd 服務管理程式啟動時，檢查有沒有漏掉的更新
+
+每當 VS Code 登記新版 Codex 擴充套件時，工具就會檢查相容性、備份新版的原始檔案，並套用原本的轉接程式和啟動器。 請保留原安裝目錄和 Node.js 執行檔。 工具不會自行下載更新或重啟 VS Code。 若視窗已經載入新版擴充套件，請等工作完成後再執行 `Developer: Reload Window`
+
+若無法從 `extensions.json` 確認唯一的版本，或新版未通過檢查，工具就不會修改該份擴充套件。 你可以在主機上執行 `python3 manage.py sync --dry-run` 查看原因，或用 `journalctl --user -u vscode-codex-remote-bridge-sync.service` 查看執行紀錄
 
 ## 在另一台主機上使用
 
@@ -59,6 +74,7 @@ python3 manage.py install
        - `3,4` 或 `3 4`：選前兩份擴充套件
        - 直接按 Enter：取消
      - 確認擴充套件版本、目標目錄與備份位置後，在 `Continue? [y/N]` 輸入 `y` 開始安裝
+     - 若工具詢問是否要在擴充套件更新後自動套用轉接程式，輸入 `y` 即可監控所選目錄，直接按 Enter 則略過。 非互動安裝會略過這一步
    - 再次執行 `python3 manage.py`，選擇 **1. Show installation status**。 看到 `Bridge installed. Original backup verified.` 表示安裝檔和備份已通過檢查
 
 3. 等正在執行的工作完成，在 VS Code 命令選擇區執行 `Developer: Reload Window`。 其他仍使用舊服務的視窗也要等工作完成後重載
@@ -86,12 +102,16 @@ python3 manage.py restore
 
 | 指令 | 用途 |
 | --- | --- |
-| `python3 manage.py status` | 辨識擴充套件，列出安裝與備份位置並核對檔案 |
+| `python3 manage.py status` | 列出監控狀態和路徑，辨識擴充套件並核對安裝檔和備份 |
 | `python3 manage.py check` | 透過本機通訊端查詢遠端控制狀態，不開啟對話 |
 | `python3 manage.py install --dry-run` | 不寫入擴充套件，先檢查啟動格式、目錄權限和 JavaScript 語法 |
 | `python3 manage.py install` | 備份並安裝，已安裝時不疊加修改 |
+| `python3 manage.py enable` | 開始監控所選目錄，須先安裝轉接程式 |
+| `python3 manage.py sync --dry-run` | 檢查監控目錄裡登記的版本，不寫入檔案 |
+| `python3 manage.py sync` | 立即檢查監控目錄，若有需要就重新套用轉接程式 |
+| `python3 manage.py disable` | 停止所有監控，保留已安裝的轉接程式 |
 | `python3 manage.py restore --dry-run` | 檢查備份能否還原目前的擴充套件，不寫入檔案 |
-| `python3 manage.py restore` | 驗證備份並還原，已還原時不重複寫入 |
+| `python3 manage.py restore` | 停止監控所選目錄，並用通過驗證的備份還原啟動器 |
 | `python3 manage.py --help` | 查看選項 |
 
 自動搜尋範圍包括 VS Code、VS Code Server、兩者的 Insiders 版本和 `VSCODE_AGENT_FOLDER`。 若有 `extensions.json`，會優先使用登記的版本。 指定自訂路徑時，可參考下列指令。 請先將變數設為實際目錄
@@ -104,11 +124,12 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 ### 指令選項
 
-- `--extension-dir` 指定擴充套件目錄（`status`、`install`、`restore`）
+- `--extension-dir` 指定擴充套件目錄（`status`、`install`、`enable`、`restore`）
   - 請選擇單一版本的目錄，裡面須有 `package.json` 和 `out/extension.js`
 
-- `--node` 指定 Node.js 執行檔（`install`）
+- `--node` 指定 Node.js 執行檔（`install`、`enable`）
   - 安裝時會用這個 `node` 執行檔檢查修改後的 JavaScript 語法
+  - 啟用監控時，工具會記住絕對路徑。 路徑變更後，請對已安裝轉接程式的擴充套件重新執行 `enable --node /path/to/node`
 
 - `--data-dir` 指定安裝和備份用的私人目錄（`install`）
   - 預設使用 `~/.local/share/vscode-codex-remote-bridge`
@@ -128,7 +149,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 - `--non-interactive` 跳過提問和確認（所有指令）
   - 標準輸入不是終端機時，工具會自動採用此模式
   - 在此模式下，省略指令時預設執行 `status`
-  - 未指定 `--extension-dir` 時，工具會自動搜尋 Codex 擴充套件：
+  - 執行 `status`、`install`、`enable` 或 `restore` 時，若未指定 `--extension-dir`，工具會自動搜尋 Codex 擴充套件：
     - 只找到一份：直接處理該份
     - 恰好找到桌面版和 VS Code Server 各一份，且未指定 `--backup-dir`：非互動模式會自動處理兩份，互動模式則會顯示選單讓你選擇
     - 其他情況：請用 `--extension-dir` 指定要處理的擴充套件目錄
@@ -137,6 +158,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 ### 安裝後的注意事項
 
 - 預設會把執行檔和備份放在 repo 外，安裝後可以移動 repo
+- 啟用監控後，工具會把監控程式和設定存放在 `~/.config/vscode-codex-remote-bridge`，把 systemd 使用者單元存放在 `~/.config/systemd/user`。 若已設定 `XDG_CONFIG_HOME`，則以該路徑取代 `~/.config`
 - 轉接程式每次啟動時都會從 VS Code 的 `PATH` 尋找 `python3`，版本須為 Python 3.11 以上
 
 ## 運作方式與限制
@@ -157,7 +179,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 ### 檢查安裝、還原和訊息轉送
 
-這組測試會在暫存目錄裡模擬 VS Code 擴充套件和 Codex 服務，確認轉接程式能正確收發訊息，並檢查安裝後能否還原原始檔案
+這組測試會在暫存目錄裡模擬 VS Code 擴充套件和 Codex 服務，檢查訊息轉送、擴充套件更新後的自動安裝和確認能否還原原始檔案
 
 ```sh
 python3 -B -m unittest discover -s tests -v

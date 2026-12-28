@@ -8,7 +8,7 @@ This bridge lets the VS Code sidebar on Linux and the ChatGPT app on your phone 
 
 Install the bridge only on the Linux **host** that runs the Codex extension. If you connect from another computer (the **client**) over Remote - SSH, you don't need to install the bridge on the client. For each selected copy of the Codex extension (`openai.chatgpt`), the installer backs up and patches `out/extension.js` to change the default launch path. This affects every VS Code window that uses that copy.
 
-Run `status`, `install`, and `restore` on the host. If the tool finds only one copy of the Codex extension, it uses that copy automatically. If it finds several, the interactive menu lists each copy's type, version, and path. You can select one, several, or all of them.
+Run `status`, `install`, `enable`, and `restore` on the host. If the tool finds only one copy of the Codex extension, it uses that copy automatically. If it finds several, the interactive menu lists each copy's type, version, and path. You can select one, several, or all of them.
 
 VS Code usually installs each extension version in a separate directory. After an update, the new version may start Codex without the bridge.
 
@@ -17,7 +17,7 @@ openai.chatgpt-26.1215.61830/  ← Bridge installed
 openai.chatgpt-26.1220.12345/  ← New version after an update (example)
 ```
 
-The new version uses the original launcher, so the session may appear to be in use again. After an update, run the first command below from the repository root on the host. The installer verifies and skips copies that already have the bridge patch. It patches only the remaining copies you select.
+The new version uses the original launcher, so the session may appear to be in use again. You can [reapply the patch automatically](#automatically-reapply-the-patch-after-extension-updates) or do it manually after each update. To patch manually, run the first command below from the repository root on the host. The installer verifies and skips copies that already have the bridge patch. It patches only the remaining copies you select.
 
 ```sh
 python3 manage.py install --dry-run
@@ -27,6 +27,21 @@ python3 manage.py install
 The first command checks compatibility without changing the extension. The installer uses regular expressions to find where the extension selects the Codex executable. It checks the launch arguments and uses Node.js to validate the syntax of the proposed JavaScript changes. It stops if it finds zero or multiple matches, the arguments differ, or the syntax check fails.
 
 Once you see `Dry run passed. No files were written.`, run the second command. Wait for active tasks to finish, then restart VS Code or run `Developer: Reload Window` in each affected window. Check that you can open the same conversation on your phone while it's still open in both the desktop and Remote - SSH windows.
+
+## Automatically reapply the patch after extension updates
+
+Automatic patching is off by default and requires `systemctl --user` on the host. If the bridge is already installed, run these commands on the host and select the copies to monitor:
+
+```sh
+python3 manage.py enable
+python3 manage.py status
+```
+
+Look for `Auto-patch watcher: active` and check the listed paths. For example, selecting only VS Code Server leaves the desktop extension alone. The tool uses [systemd.path](https://www.freedesktop.org/software/systemd/man/latest/systemd.path.html) to watch each selected directory's `extensions.json`. It also checks for missed updates when your systemd user manager starts.
+
+When VS Code registers a new version of the Codex extension, the tool checks compatibility and backs up the original `out/extension.js`. It then patches the new version to use the existing bridge and launcher. Keep the original installation directory and the Node.js executable in place. The tool doesn't download updates or restart VS Code. If a window has already loaded the new version, wait for active tasks to finish, then run `Developer: Reload Window`.
+
+If the tool can't identify a single Codex extension version in `extensions.json` or the new version fails a check, it leaves that copy untouched. On the host, run `python3 manage.py sync --dry-run` to see why, or run `journalctl --user -u vscode-codex-remote-bridge-sync.service` to view the logs.
 
 ## Set up another host
 
@@ -59,6 +74,7 @@ You'll need Python 3.11 or later, Node.js, the `openai.chatgpt` extension for VS
        - `3,4` or `3 4`: Select the first two copies.
        - Press Enter without a selection to cancel.
      - Review the extension version, target directory, and backup location. Enter `y` at the `Continue? [y/N]` prompt to install.
+     - If prompted about automatic patching, enter `y` to enable it for the selected copies or press Enter to skip it. Non-interactive installation skips this step.
    - Run `python3 manage.py` again and select **1. Show installation status**. The message `Bridge installed. Original backup verified.` confirms that the installed files and backup passed verification.
 
 3. Wait for active tasks to finish, then run `Developer: Reload Window` from the VS Code Command Palette. Reload any other windows still using the old service once their tasks finish.
@@ -86,12 +102,16 @@ To update the bridge itself, run `restore` with the version of the bridge you or
 
 | Command | What it does |
 | --- | --- |
-| `python3 manage.py status` | Identifies the extension. If the bridge is installed, shows the installation and backup paths and verifies the files. |
+| `python3 manage.py status` | Shows watcher status and monitored paths. Identifies the extension and verifies the installed bridge and backup. |
 | `python3 manage.py check` | Checks remote control status over a local socket without opening a conversation. |
 | `python3 manage.py install --dry-run` | Checks the launch code, directory permissions, and JavaScript syntax without modifying the extension. |
 | `python3 manage.py install` | Backs up the original file and installs the bridge. Skips installation if the bridge is already installed. |
+| `python3 manage.py enable` | Adds the selected, already patched extensions to automatic monitoring. |
+| `python3 manage.py sync --dry-run` | Checks the registered versions in monitored directories without writing files. |
+| `python3 manage.py sync` | Reapplies the patch in monitored directories as needed. |
+| `python3 manage.py disable` | Stops all monitoring without removing existing patches. |
 | `python3 manage.py restore --dry-run` | Checks whether the backup matches the current extension without modifying it. |
-| `python3 manage.py restore` | Verifies the backup and restores the original launcher. Leaves the file untouched if the original launcher is already in place. |
+| `python3 manage.py restore` | Stops monitoring the selected directories and restores the original launchers from verified backups. |
 | `python3 manage.py --help` | Lists the available options. |
 
 The tool searches the extension directories for VS Code, VS Code Server, and their Insiders editions. It also checks `VSCODE_AGENT_FOLDER` if set. When it finds an `extensions.json` file, it uses the versions registered there.
@@ -106,11 +126,12 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 ### Command-line options
 
-- `--extension-dir` selects the extension directory (`status`, `install`, `restore`).
+- `--extension-dir` selects the extension directory (`status`, `install`, `enable`, `restore`).
   - Choose the directory for a single version. It must contain `package.json` and `out/extension.js`.
 
-- `--node` specifies the Node.js executable (`install`).
+- `--node` specifies the Node.js executable (`install`, `enable`).
   - The installer uses this `node` executable to check the syntax of the modified JavaScript.
+  - Automatic patching saves the absolute path. If it changes, run `enable --node /path/to/node` again for the patched copies.
 
 - `--data-dir` sets the private directory for the bridge and its backups (`install`).
   - The default is `~/.local/share/vscode-codex-remote-bridge`.
@@ -130,7 +151,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 - `--non-interactive` skips prompts and confirmations (all commands).
   - The tool automatically uses this mode when standard input isn't a terminal.
   - If you omit the command in this mode, the tool runs `status`.
-  - Unless you specify `--extension-dir`, the tool searches for Codex extensions on the host:
+  - For `status`, `install`, `enable`, and `restore`, the tool searches for Codex extensions on the host unless you specify `--extension-dir`:
     - If it finds only one copy, it uses that copy.
     - If it finds exactly one desktop copy and one VS Code Server copy, and you haven't specified `--backup-dir`, it handles both automatically. In interactive mode, you choose from a menu instead.
     - In all other cases, use `--extension-dir` to specify the extension directory.
@@ -139,6 +160,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 ### After installation
 
 - By default, the executable and backups live outside the repository, so you can move the repository after installation.
+- Automatic patching stores its scripts and configuration in `~/.config/vscode-codex-remote-bridge` and its user units in `~/.config/systemd/user`. If set, `XDG_CONFIG_HOME` replaces `~/.config`.
 - Each time the bridge starts, it looks up `python3` on the VS Code host's `PATH`. It requires Python 3.11 or later.
 
 ## How it works and current limitations
@@ -159,7 +181,7 @@ If you're modifying the bridge, run either of the following commands from the re
 
 ### Test installation, restoration, and message forwarding
 
-These tests simulate the VS Code extension and the Codex service in temporary directories. They check that the bridge forwards messages in both directions and can restore the original extension file after installation.
+These tests simulate the VS Code extension and the Codex service in temporary directories. They check message forwarding and verify that the tool automatically reapplies the patch after an extension update and can restore the original file.
 
 ```sh
 python3 -B -m unittest discover -s tests -v

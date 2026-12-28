@@ -14,6 +14,7 @@ if sys.version_info < (3, 11) or sys.platform != "linux":
     sys.exit("Use Python 3.11 or later on the Linux host running the VS Code extension.")
 
 import vscode_codex_remote_bridge as bridge
+from auto_patch import AutoPatch
 from installer import (
     BACKUP, Error, Extension, discover, extension_roots, extension_version, is_desktop_server_pair,
 )
@@ -24,6 +25,9 @@ ACTIONS = {
     "check": "Check the Codex connection",
     "install": "Install the bridge",
     "restore": "Restore the original launcher",
+    "enable": "Enable automatic patching for selected extensions",
+    "disable": "Disable automatic patching for all extensions",
+    "sync": "Patch updates in the monitored extension directories",
 }
 
 
@@ -37,7 +41,7 @@ def parse_args():
     parser.add_argument("--codex-home", type=Path, help="Codex data directory (defaults to CODEX_HOME or ~/.codex)")
     parser.add_argument("--data-dir", type=Path, help="private directory for the bridge and backups")
     parser.add_argument("--backup-dir", type=Path, help="location of a backup that you moved")
-    parser.add_argument("--dry-run", action="store_true", help="preview installation or restoration without writing files")
+    parser.add_argument("--dry-run", action="store_true", help="preview install, restore, or sync without writing files")
     parser.add_argument("--non-interactive", action="store_true",
                         help="skip prompts and fail if required information is missing")
     args = parser.parse_args()
@@ -49,12 +53,16 @@ def parse_args():
             args.action = list(ACTIONS)[select_number(len(ACTIONS))]
         else:
             args.action = "status"
-    if args.dry_run and args.action not in ("install", "restore"):
-        parser.error("--dry-run requires install or restore")
+    if args.dry_run and args.action not in ("install", "restore", "sync"):
+        parser.error("--dry-run requires install, restore, or sync")
     if args.backup_dir and args.action != "restore":
         parser.error("--backup-dir requires restore")
-    if (args.data_dir or args.node) and args.action != "install":
-        parser.error("--data-dir and --node are only available with install")
+    if args.data_dir and args.action != "install":
+        parser.error("--data-dir requires install")
+    if args.node and args.action not in ("install", "enable"):
+        parser.error("--node requires install or enable")
+    if args.extension_dir and args.action not in ("status", "install", "restore", "enable"):
+        parser.error("--extension-dir requires status, install, restore, or enable")
     if args.codex_home and args.action not in ("check", "install"):
         parser.error("--codex-home requires check or install")
     return args
@@ -210,14 +218,10 @@ def backup_directory(args, ext):
             directory = ask_path(f"Backup missing for {ext.target}. Enter the backup directory: ")
 
 
-def main():
-    args = parse_args()
-    if args.action == "check":
-        codex_home(args, probe=True)
-        return
+def manage_extensions(args, watcher, extensions):
     pending = []
-    for ext in choose_extensions(args):
-        print(f"Codex {ext.version}  {ext.target.parent.parent}")
+    for ext in extensions:
+        print(f"Codex {ext.version}  {ext.directory}")
         if ext.path:
             print(f"Bridge  {ext.path}")
             print(f"Original backup  {ext.path.parent / BACKUP}")
@@ -230,7 +234,11 @@ def main():
             print("The extension is using its original launcher.")
             if args.action == "install":
                 pending.append(ext)
-    if not pending:
+    monitored = watcher.targets() if args.action == "restore" else {}
+    stop = [ext for ext in extensions if str(ext.extensions_dir) in monitored]
+    for ext in stop:
+        print(f"Restore will stop automatic patching in {ext.extensions_dir}.")
+    if not pending and not stop:
         return
 
     if args.action == "install":
@@ -244,18 +252,52 @@ def main():
             ext.install(base, node, home, dry_run=True)
         if not args.dry_run:
             confirm(args)
-            for ext in pending:
-                ext.install(base, node, home)
+            with watcher.lock(pending):
+                for ext in pending:
+                    ext.install(base, node, home)
+            if args.interactive and all((ext.extensions_dir / "extensions.json").is_file() for ext in extensions):
+                print("Bridge installed. Automatic patching is optional.")
+                answer = input("Enable automatic patching after extension updates with systemd? [y/N] ")
+                if answer.strip().lower() in {"y", "yes"}:
+                    with watcher.lock():
+                        watcher.enable(extensions, node)
     else:
         backups = [(ext, backup_directory(args, ext)) for ext in pending]
         if not args.dry_run:
             confirm(args)
-            for ext, directory in backups:
-                ext.restore(directory)
+            with watcher.lock(extensions):
+                watcher.disable(extensions)
+                for ext, directory in backups:
+                    ext.restore(directory)
     if args.dry_run:
         print("Dry run passed. No files were written.")
     else:
         print("Done. When your work is finished, run 'Developer: Reload Window' in VS Code.")
+
+
+def main():
+    args = parse_args()
+    watcher = AutoPatch()
+    if args.action == "check":
+        codex_home(args, probe=True)
+    elif args.action == "enable":
+        extensions = choose_extensions(args)
+        node = find_node(args)
+        with watcher.lock():
+            watcher.enable(extensions, node)
+    elif args.action == "disable":
+        with watcher.lock():
+            watcher.disable()
+    elif args.action == "sync":
+        if args.dry_run:
+            watcher.sync(dry_run=True)
+        else:
+            with watcher.lock():
+                watcher.sync()
+    else:
+        if args.action == "status":
+            watcher.status()
+        manage_extensions(args, watcher, choose_extensions(args))
 
 
 if __name__ == "__main__":

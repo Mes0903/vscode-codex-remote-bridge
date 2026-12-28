@@ -67,6 +67,16 @@ def is_desktop_server_pair(candidates):
     return len(roots & (desktops - servers)) == 1 and len(roots & (servers - desktops)) == 1
 
 
+def registered_versions(index):
+    try:
+        items = json.loads(read_file(index))
+        ensure(isinstance(items, list), f"Invalid extension index: {index}")
+        return [(item["relativeLocation"], item.get("version")) for item in items
+                if item["identifier"]["id"].lower() == "openai.chatgpt"]
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise Error(f"Cannot read the Codex registration in {index}.") from exc
+
+
 def discover():
     """Prefer VS Code's installed-extension index over leftover directories."""
     desktops, servers = extension_roots()
@@ -77,11 +87,9 @@ def discover():
         index = base / "extensions.json"
         if index.is_file():
             try:
-                items = json.loads(index.read_bytes())
-                active = {item.get("relativeLocation") for item in items
-                          if item["identifier"]["id"].lower() == "openai.chatgpt"}
+                active = {name for name, _ in registered_versions(index)}
                 candidates = {p for p in candidates if p.name in active}
-            except (ValueError, TypeError, AttributeError, KeyError, OSError):
+            except (Error, ValueError, TypeError, AttributeError, KeyError, OSError):
                 # Never select an obsolete version on a damaged index.
                 continue
         found.update(p.resolve() for p in candidates)
@@ -142,9 +150,19 @@ def extension_version(root):
     return str(meta.get("version", "unknown"))
 
 
+def bridge_files(home):
+    launcher = "#!/bin/sh\n"
+    if home:
+        launcher += "export CODEX_HOME=" + shlex.quote(str(home)) + "\n"
+    launcher += f'exec python3 -ISB "${{0%/*}}/{BRIDGE.name}" "$@"\n'
+    return {BRIDGE.name: read_file(BRIDGE), "run": launcher.encode()}
+
+
 class Extension:
     def __init__(self, directory):
         root = Path(directory).expanduser().resolve(strict=True)
+        self.directory = root
+        self.extensions_dir = root.parent
         self.version = extension_version(root)
         self.target = root / "out" / "extension.js"
         ensure(self.target.resolve() == self.target,
@@ -189,18 +207,13 @@ class Extension:
             ensure(digest(read_file(folder / name)) == meta.get(name),
                    f"The installed copy of {name} has changed.")
 
-    def install(self, base, node, home=None, dry_run=False):
+    def install(self, base, node, home=None, dry_run=False, *, template=None):
         ensure(not self.path, "The bridge is already installed. Restore the extension first.")
         base = base.expanduser().resolve()
-        ensure(not base.is_relative_to(self.target.parent.parent),
+        ensure(not base.is_relative_to(self.directory),
                "Choose a backup directory outside the extension.")
         # Never execute code from a mutable project checkout when the editor starts.
-        runtime = read_file(BRIDGE)
-        launcher = "#!/bin/sh\n"
-        if home:
-            launcher += "export CODEX_HOME=" + shlex.quote(str(home)) + "\n"
-        launcher += f'exec python3 -ISB "${{0%/*}}/{BRIDGE.name}" "$@"\n'
-        runner = launcher.encode()
+        files = bridge_files(home) if template is None else template
         # Preflight before creating any backup or state directory.
         ensure(os.access(self.target.parent, os.W_OK | os.X_OK),
                "Cannot write to the extension directory.")
@@ -222,16 +235,18 @@ class Extension:
         folder = Path(tempfile.mkdtemp(prefix="install-", dir=base))
         patched = rewrite(self.data, folder / "run")
         syntax_check(node, patched)
-        files = {BACKUP: self.data, BRIDGE.name: runtime, "run": runner}
         meta = {"target": str(self.target), "version": self.version,
                 "original": digest(self.data), "patched": digest(patched),
-                BRIDGE.name: digest(runtime), "run": digest(runner)}
-        files["manifest.json"] = (json.dumps(meta, indent=2) + "\n").encode()
+                BRIDGE.name: digest(files[BRIDGE.name]), "run": digest(files["run"])}
+        files = {**files, BACKUP: self.data, "manifest.json": (json.dumps(meta, indent=2) + "\n").encode()}
         for name, contents in files.items():
             write_private(folder / name, contents, 0o700 if name == "run" else 0o600)
             ensure(read_file(folder / name) == contents,
                    f"Could not verify {name}. Installation canceled.")
         print(f"Backup directory  {folder}")
+        if template is not None:
+            active = registered_versions(self.extensions_dir / "extensions.json")
+            ensure(active == [(self.directory.name, self.version)], "Codex registration changed. Run sync again.")
         replace(self.target, self.data, patched)
         return folder
 
