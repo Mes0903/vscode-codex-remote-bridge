@@ -83,6 +83,21 @@ python3 manage.py status
 
 4. 在側欄開啟一段已儲存的對話，保持視窗開啟。 在手機上選擇同一台 host 和同一段對話，傳送一則測試訊息，確認各端的 session 上能同時看到對話（client 同理，三方應該要能同時顯示）
 
+## 安裝後對話仍被占用
+
+完成安裝後，即使 Remote SSH 已斷線，安裝前啟動的獨立 Codex 行程可能仍持有這段對話的寫入鎖。 `install` 和 `status` 會列出偵測到的行程編號（PID）、啟動時間和持有寫入鎖的對話數量，不會停止任何行程
+
+在主機上另開終端機，先執行第一行查看受影響的對話。 確認要停止哪個行程後，再執行第二行：
+
+```sh
+python3 manage.py cleanup --dry-run
+python3 manage.py cleanup
+```
+
+選擇一個行程，核對執行檔路徑、對話 ID 和可取得的對話名稱。 **停止行程會中斷該行程的所有對話，包含仍在執行的工作**。 確認你的工作都執行完成後，你可以在 `Continue? [y/N]` 輸入 `y` 來清除這些舊的行程以將鎖釋放出來
+
+工具會排除共用的 Codex 背景服務和啟動 `cleanup` 的 Codex 行程。 若行程身分或鎖清單已變更，工具會取消操作。 否則工具只會送出一次 `SIGTERM`，再檢查行程是否結束、寫入鎖是否釋放
+
 ## 還原
 
 在安裝時使用的主機上執行 `python3 manage.py`，選擇 **4. Restore the original launcher**。 確認擴充套件版本與備份位置後，在 `Continue? [y/N]` 輸入 `y`。 還原不需要背景服務上線
@@ -111,6 +126,8 @@ python3 manage.py restore
 | `python3 manage.py enable` | 開始監控所選目錄，須先安裝轉接程式 |
 | `python3 manage.py sync --dry-run` | 檢查監控目錄裡登記的版本，不寫入檔案 |
 | `python3 manage.py sync` | 立即檢查監控目錄，若有需要就重新套用轉接程式 |
+| `python3 manage.py cleanup --dry-run` | 列出持有寫入鎖的獨立 Codex 行程及受影響的對話 |
+| `python3 manage.py cleanup` | 選擇一個行程，確認後停止該行程並檢查寫入鎖是否釋放 |
 | `python3 manage.py disable` | 停止所有監控，保留已安裝的轉接程式 |
 | `python3 manage.py restore --dry-run` | 檢查備份能否還原目前的擴充套件，不寫入檔案 |
 | `python3 manage.py restore` | 停止監控所選目錄，並用通過驗證的備份還原啟動器 |
@@ -126,7 +143,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 ### 指令選項
 
-- `--extension-dir` 指定擴充套件目錄（`status`、`install`、`enable`、`restore`）
+- `--extension-dir` 指定擴充套件目錄（`status`、`install`、`enable`、`restore`、`cleanup`）
   - 請選擇單一版本的目錄，裡面須有 `package.json` 和 `out/extension.js`
 
 - `--node` 指定 Node.js 執行檔（`install`、`enable`）
@@ -153,6 +170,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 - `--non-interactive` 跳過提問和確認（所有指令）
   - 標準輸入不是終端機時，工具會自動採用此模式
+  - 在此模式下，`cleanup` 只會列出行程和對話，不會停止行程
   - 在此模式下，省略指令時預設執行 `status`
   - 執行 `status`、`install`、`enable` 或 `restore` 時，若未指定 `--extension-dir`，工具會自動搜尋 Codex 擴充套件：
     - 只找到一份：直接處理該份
@@ -172,7 +190,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 - 目前僅支援 Linux，使用 `SO_PEERCRED` 核對本機服務所屬帳號。 單一訊息上限為 32 MiB
 - 若重開機後側欄連不上，先執行 `codex remote-control start`，再執行 `python3 manage.py check` 並重載視窗。 轉接程式不會自行啟動第二個服務
-- 若側欄仍顯示占用，請檢查其他未重載的視窗，並確認 [host 和 client 的執行檔設定](#host-和-client-的執行檔設定)
+- 若側欄仍顯示占用，請檢查其他未重載的視窗、[仍持有寫入鎖的行程](#安裝後對話仍被占用)，以及 [host 和 client 的執行檔設定](#host-和-client-的執行檔設定)
 
 > **注意：** 單一寫入者機制只限制哪個背景服務能寫入對話，不會阻止多個用戶端同時送出訊息。 因此我們的 Bridge 自然也不保證不同用戶端的訊息會依送出順序抵達
 >

@@ -6,6 +6,7 @@ import asyncio
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ if sys.version_info < (3, 11) or sys.platform != "linux":
     sys.exit("Use Python 3.11 or later on the Linux host running the VS Code extension.")
 
 import vscode_codex_remote_bridge as bridge
+import cleanup
 from auto_patch import DEFAULT_DELAY, MAX_DELAY, AutoPatch
 from installer import (
     BACKUP, Error, Extension, discover, extension_roots, extension_version, is_desktop_server_pair,
@@ -28,6 +30,7 @@ ACTIONS = {
     "enable": "Enable automatic patching for selected extensions",
     "disable": "Disable automatic patching for all extensions",
     "sync": "Patch updates in the monitored extension directories",
+    "cleanup": "Review and stop a standalone VS Code Codex process holding session locks",
 }
 
 
@@ -44,9 +47,10 @@ def parse_args():
     parser.add_argument("--codex-home", type=Path, help="Codex data directory (defaults to CODEX_HOME or ~/.codex)")
     parser.add_argument("--data-dir", type=Path, help="private directory for the bridge and backups")
     parser.add_argument("--backup-dir", type=Path, help="location of a backup that you moved")
-    parser.add_argument("--dry-run", action="store_true", help="preview install, restore, or sync without writing files")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="preview install, restore, sync, or cleanup without changes")
     parser.add_argument("--non-interactive", action="store_true",
-                        help="skip prompts and fail if required information is missing")
+                        help="skip prompts and fail if required information is missing; cleanup only previews")
     args = parser.parse_args()
     args.interactive = sys.stdin.isatty() and not args.non_interactive
     if not args.action:
@@ -56,8 +60,8 @@ def parse_args():
             args.action = list(ACTIONS)[select_number(len(ACTIONS))]
         else:
             args.action = "status"
-    if args.dry_run and args.action not in ("install", "restore", "sync"):
-        parser.error("--dry-run requires install, restore, or sync")
+    if args.dry_run and args.action not in ("install", "restore", "sync", "cleanup"):
+        parser.error("--dry-run requires install, restore, sync, or cleanup")
     if args.backup_dir and args.action != "restore":
         parser.error("--backup-dir requires restore")
     if args.data_dir and args.action != "install":
@@ -69,8 +73,8 @@ def parse_args():
             parser.error("--delay requires enable or an interactive install")
         if not 1 <= args.delay <= MAX_DELAY:
             parser.error(f"--delay must be between 1 and {MAX_DELAY} seconds")
-    if args.extension_dir and args.action not in ("status", "install", "restore", "enable"):
-        parser.error("--extension-dir requires status, install, restore, or enable")
+    if args.extension_dir and args.action not in ("status", "install", "restore", "enable", "cleanup"):
+        parser.error("--extension-dir requires status, install, restore, enable, or cleanup")
     if args.codex_home and args.action not in ("check", "install"):
         parser.error("--codex-home requires check or install")
     return args
@@ -214,6 +218,55 @@ def confirm(args):
             raise KeyboardInterrupt
 
 
+def warn_about_writers(args, extensions):
+    try:
+        directory = None
+        if args.extension_dir or (len(extensions) == 1
+                                  and extensions[0].extensions_dir not in cleanup.default_roots()):
+            directory = extensions[0].directory
+        writers = cleanup.writers(directory)
+    except (Error, OSError, ValueError) as exc:
+        print(f"Could not check session locks: {exc}")
+        return
+    if writers:
+        print("Warning: standalone VS Code Codex processes still hold session locks:")
+        for writer in writers:
+            print(f"  {writer.summary()}")
+        option = f" --extension-dir {shlex.quote(str(directory))}" if directory else ""
+        print(f"Review them in a separate terminal:\n  python3 manage.py cleanup{option}")
+
+
+def cleanup_writers(args):
+    writers = cleanup.writers(args.extension_dir)
+    if not writers:
+        print("No standalone VS Code Codex processes with session locks found.")
+        return
+    preview = args.dry_run or not args.interactive
+    parents = cleanup.ancestors()
+    choices = []
+    for writer in writers:
+        if writer.protected(parents):
+            print(f"  {writer.summary()}  (current process tree or session, protected)")
+        else:
+            choices.append(writer)
+            print(f"  {len(choices)}. {writer.summary()}")
+        if preview:
+            cleanup.show_sessions(writer)
+    if preview:
+        print("Preview only. No signals sent.")
+        return
+    if not choices:
+        print("Run cleanup from a separate terminal after your work is finished.")
+        return
+    target = choices[select_number(len(choices))]
+    print(target.summary())
+    cleanup.show_sessions(target)
+    print(f"Stopping PID {target.pid} disconnects ALL its sessions and may interrupt running tasks.")
+    print("Cleanup does not delete conversation history.")
+    confirm(args)
+    cleanup.stop(target, args.extension_dir)
+
+
 def backup_directory(args, ext):
     directory = args.backup_dir
     while True:
@@ -288,6 +341,8 @@ def main():
     watcher = AutoPatch()
     if args.action == "check":
         codex_home(args, probe=True)
+    elif args.action == "cleanup":
+        cleanup_writers(args)
     elif args.action == "enable":
         extensions = choose_extensions(args)
         node = find_node(args)
@@ -305,7 +360,10 @@ def main():
     else:
         if args.action == "status":
             watcher.status()
-        manage_extensions(args, watcher, choose_extensions(args))
+        extensions = choose_extensions(args)
+        manage_extensions(args, watcher, extensions)
+        if args.action in ("install", "status"):
+            warn_about_writers(args, extensions)
 
 
 if __name__ == "__main__":

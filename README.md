@@ -83,6 +83,21 @@ You'll need Python 3.11 or later, Node.js, the `openai.chatgpt` extension for VS
 
 4. Open a saved conversation in the VS Code sidebar and leave the window open. If you use both the host desktop and Remote - SSH, open the same conversation in both windows. On your phone, select the same host and conversation, then send a test message. Check that the message appears on your phone and in each open window.
 
+## If a conversation is still in use after installation
+
+A standalone Codex process that started before you installed the bridge may still hold a conversation's write lock, even after you disconnect from Remote - SSH. For each process they detect, `install` and `status` list the process ID (PID), start time, and number of locked conversations. Neither command stops any processes.
+
+Open a separate terminal on the host. Run the first command to review the affected conversations. Run the second command when you know which process to stop:
+
+```sh
+python3 manage.py cleanup --dry-run
+python3 manage.py cleanup
+```
+
+Select one process and check the executable path, conversation IDs, and any available titles. **Stopping the process disconnects all conversations it handles and interrupts any tasks still running.** Once all your tasks have finished, enter `y` at the `Continue? [y/N]` prompt to stop the selected process and release its locks.
+
+The tool excludes the shared Codex service and the Codex process that launched `cleanup`. If the process identity or list of locks has changed, the tool cancels the operation. Otherwise, it sends `SIGTERM` once and checks whether the process exited and released its write locks.
+
 ## Restore the original launcher
 
 On the host where you installed the bridge, run `python3 manage.py` and select **4. Restore the original launcher**. Check the extension version and backup location, then enter `y` at the `Continue? [y/N]` prompt. You can restore the launcher even if the Codex service is offline.
@@ -111,6 +126,8 @@ To update the bridge itself, run `restore` with the version of the bridge you or
 | `python3 manage.py enable` | Adds the selected, already patched extensions to automatic monitoring. |
 | `python3 manage.py sync --dry-run` | Checks the registered versions in monitored directories without writing files. |
 | `python3 manage.py sync` | Checks monitored directories immediately and reapplies the patch if needed. |
+| `python3 manage.py cleanup --dry-run` | Lists standalone Codex processes that hold write locks and the affected conversations. |
+| `python3 manage.py cleanup` | Stops one selected process after confirmation and checks that it released its write locks. |
 | `python3 manage.py disable` | Stops all monitoring without removing existing patches. |
 | `python3 manage.py restore --dry-run` | Checks whether the backup matches the current extension without modifying it. |
 | `python3 manage.py restore` | Stops monitoring the selected directories and restores the original launchers from verified backups. |
@@ -128,7 +145,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 ### Command-line options
 
-- `--extension-dir` selects the extension directory (`status`, `install`, `enable`, `restore`).
+- `--extension-dir` selects the extension directory (`status`, `install`, `enable`, `restore`, `cleanup`).
   - Choose the directory for a single version. It must contain `package.json` and `out/extension.js`.
 
 - `--node` specifies the Node.js executable (`install`, `enable`).
@@ -155,6 +172,7 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 
 - `--non-interactive` skips prompts and confirmations (all commands).
   - The tool automatically uses this mode when standard input isn't a terminal.
+  - In this mode, `cleanup` lists processes and conversations without stopping any processes.
   - If you omit the command in this mode, the tool runs `status`.
   - For `status`, `install`, `enable`, and `restore`, the tool searches for Codex extensions on the host unless you specify `--extension-dir`:
     - If it finds only one copy, it uses that copy.
@@ -174,7 +192,7 @@ When two Codex services try to write to the same conversation, Codex's [single-w
 
 - The bridge currently supports Linux only. It uses `SO_PEERCRED` to verify that the local service runs under your account. Each message is limited to 32 MiB.
 - If the sidebar can't connect after a reboot, run `codex remote-control start`, then `python3 manage.py check`, and reload the window. The bridge never starts a second service on its own.
-- If the sidebar still reports that the conversation is in use, check for windows you haven't reloaded and review the [host and client executable settings](#host-and-client-executable-settings).
+- If the sidebar still reports that the conversation is in use, check for windows you haven't reloaded, [identify processes that hold write locks](#if-a-conversation-is-still-in-use-after-installation), and review the [host and client executable settings](#host-and-client-executable-settings).
 
 > **Note:** The single-writer rule limits which background service can write to a conversation. It doesn't prevent multiple clients from sending messages at the same time. The bridge can't guarantee that messages from different clients will reach Codex in the order you sent them.
 >
