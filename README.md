@@ -39,6 +39,8 @@ python3 manage.py status
 
 Look for `Auto-patch watcher: active` and check the listed paths. For example, selecting only VS Code Server leaves the desktop extension alone. The tool uses [systemd.path](https://www.freedesktop.org/software/systemd/man/latest/systemd.path.html) to watch each selected directory's `extensions.json`. It also checks for missed updates when your systemd user manager starts.
 
+By default, the watcher waits 2 seconds before checking for updates so it can process several changes together. To set a different delay, such as 5 seconds, run `python3 manage.py enable --delay 5` on the host. Run `python3 manage.py status` to verify the setting. The `--delay` option applies only to automatic checks. When you run `sync` manually, it skips this delay.
+
 When VS Code registers a new version of the Codex extension, the tool checks compatibility and backs up the original `out/extension.js`. It then patches the new version to use the existing bridge and launcher. Keep the original installation directory and the Node.js executable in place. The tool doesn't download updates or restart VS Code. If a window has already loaded the new version, wait for active tasks to finish, then run `Developer: Reload Window`.
 
 If the tool can't identify a single Codex extension version in `extensions.json` or the new version fails a check, it leaves that copy untouched. On the host, run `python3 manage.py sync --dry-run` to see why, or run `journalctl --user -u vscode-codex-remote-bridge-sync.service` to view the logs.
@@ -108,7 +110,7 @@ To update the bridge itself, run `restore` with the version of the bridge you or
 | `python3 manage.py install` | Backs up the original file and installs the bridge. Skips installation if the bridge is already installed. |
 | `python3 manage.py enable` | Adds the selected, already patched extensions to automatic monitoring. |
 | `python3 manage.py sync --dry-run` | Checks the registered versions in monitored directories without writing files. |
-| `python3 manage.py sync` | Reapplies the patch in monitored directories as needed. |
+| `python3 manage.py sync` | Checks monitored directories immediately and reapplies the patch if needed. |
 | `python3 manage.py disable` | Stops all monitoring without removing existing patches. |
 | `python3 manage.py restore --dry-run` | Checks whether the backup matches the current extension without modifying it. |
 | `python3 manage.py restore` | Stops monitoring the selected directories and restores the original launchers from verified backups. |
@@ -132,6 +134,9 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 - `--node` specifies the Node.js executable (`install`, `enable`).
   - The installer uses this `node` executable to check the syntax of the modified JavaScript.
   - Automatic patching saves the absolute path. If it changes, run `enable --node /path/to/node` again for the patched copies.
+- `--delay SECONDS` sets how many seconds the watcher waits before checking for updates (`enable`, interactive `install`).
+  - Enter a whole number from 1 to 60. All directories monitored by the same user on the host share this setting.
+  - If you omit `--delay`, the watcher keeps the current setting. The first time you enable the watcher, the default is 2 seconds.
 
 - `--data-dir` sets the private directory for the bridge and its backups (`install`).
   - The default is `~/.local/share/vscode-codex-remote-bridge`.

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import call, patch
 
 import auto_patch
@@ -54,6 +54,56 @@ class AutoPatchTests(unittest.TestCase):
     def enable(self, directory):
         self.install(directory)
         self.cli("enable", "--node", sys.executable, "--extension-dir", directory)
+
+    def service(self):
+        return (self.units / (auto_patch.UNIT + ".service")).read_text()
+
+    def test_default_delay_and_start_limit(self):
+        self.enable(self.original)
+        service = self.service()
+        self.assertIn("ExecStartPre=/usr/bin/sleep 2\n", service)
+        self.assertIn("StartLimitIntervalSec=10s\n", service)
+        self.assertIn("StartLimitBurst=6\n", service)
+
+    def test_delay_is_shared_and_survives_changes_to_monitored_roots(self):
+        self.install(self.original)
+        self.cli("enable", "--node", sys.executable, "--delay", "5")
+        self.enable(self.extension(self.server, "1"))
+        self.assertIn("ExecStartPre=/usr/bin/sleep 5\n", self.service())
+        self.cli("restore", "--extension-dir", self.original)
+        self.assertIn("ExecStartPre=/usr/bin/sleep 5\n", self.service())
+        self.cli("status", "--extension-dir", self.server / "openai.chatgpt-1")
+        self.assertIn("Auto-patch delay: 5 s", self.log.getvalue())
+        self.cli("disable")
+        self.cli("enable", "--node", sys.executable, "--extension-dir", self.server / "openai.chatgpt-1")
+        self.assertIn("ExecStartPre=/usr/bin/sleep 2\n", self.service())
+
+    def test_shorter_delay_allows_more_starts_without_reinstalling(self):
+        self.enable(self.original)
+        launcher = installer.Extension(self.original).path
+        self.cli("enable", "--node", sys.executable, "--delay", "1")
+        service = self.service()
+        self.assertIn("ExecStartPre=/usr/bin/sleep 1\n", service)
+        self.assertIn("StartLimitBurst=11\n", service)
+        self.assertEqual(installer.Extension(self.original).path, launcher)
+
+    def test_invalid_delay_does_not_change_monitoring(self):
+        self.enable(self.original)
+        previous = self.service()
+        self.systemctl.reset_mock()
+        with redirect_stderr(io.StringIO()):
+            for value in ("0", "-1", "1.5", "abc", "61"):
+                with self.subTest(value=value), self.assertRaises(SystemExit):
+                    self.cli("enable", "--delay", value, "--node", sys.executable)
+            for action in ("install", "sync", "status", "restore", "disable", "check"):
+                with self.subTest(action=action), self.assertRaises(SystemExit):
+                    self.cli(action, "--delay", "3")
+        self.systemctl.assert_not_called()
+        self.assertEqual(self.service(), previous)
+
+    def test_interactive_install_can_set_delay(self):
+        self.cli("install", "--node", sys.executable, "--delay", "3", answers=["", "y", "y"])
+        self.assertIn("ExecStartPre=/usr/bin/sleep 3\n", self.service())
 
     def test_only_enrolled_root_survives_version_change(self):
         with patch.dict(os.environ, CODEX_HOME=str(self.home / "custom home")), \

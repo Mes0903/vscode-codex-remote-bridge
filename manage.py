@@ -14,7 +14,7 @@ if sys.version_info < (3, 11) or sys.platform != "linux":
     sys.exit("Use Python 3.11 or later on the Linux host running the VS Code extension.")
 
 import vscode_codex_remote_bridge as bridge
-from auto_patch import AutoPatch
+from auto_patch import DEFAULT_DELAY, MAX_DELAY, AutoPatch
 from installer import (
     BACKUP, Error, Extension, discover, extension_roots, extension_version, is_desktop_server_pair,
 )
@@ -38,6 +38,9 @@ def parse_args():
     parser.add_argument("action", choices=ACTIONS, nargs="?", help="omit to open the interactive menu")
     parser.add_argument("--extension-dir", type=Path, help="Codex extension directory containing package.json")
     parser.add_argument("--node", help="Node.js executable for syntax checks")
+    parser.add_argument("--delay", type=int, metavar="SECONDS",
+                        help=f"wait before automatic sync (enable or interactive install, 1-{MAX_DELAY} seconds, "
+                             f"default: {DEFAULT_DELAY})")
     parser.add_argument("--codex-home", type=Path, help="Codex data directory (defaults to CODEX_HOME or ~/.codex)")
     parser.add_argument("--data-dir", type=Path, help="private directory for the bridge and backups")
     parser.add_argument("--backup-dir", type=Path, help="location of a backup that you moved")
@@ -61,6 +64,11 @@ def parse_args():
         parser.error("--data-dir requires install")
     if args.node and args.action not in ("install", "enable"):
         parser.error("--node requires install or enable")
+    if args.delay is not None:
+        if args.action != "enable" and not (args.action == "install" and args.interactive and not args.dry_run):
+            parser.error("--delay requires enable or an interactive install")
+        if not 1 <= args.delay <= MAX_DELAY:
+            parser.error(f"--delay must be between 1 and {MAX_DELAY} seconds")
     if args.extension_dir and args.action not in ("status", "install", "restore", "enable"):
         parser.error("--extension-dir requires status, install, restore, or enable")
     if args.codex_home and args.action not in ("check", "install"):
@@ -260,7 +268,7 @@ def manage_extensions(args, watcher, extensions):
                 answer = input("Enable automatic patching after extension updates with systemd? [y/N] ")
                 if answer.strip().lower() in {"y", "yes"}:
                     with watcher.lock():
-                        watcher.enable(extensions, node)
+                        watcher.enable(extensions, node, delay=args.delay)
     else:
         backups = [(ext, backup_directory(args, ext)) for ext in pending]
         if not args.dry_run:
@@ -284,7 +292,7 @@ def main():
         extensions = choose_extensions(args)
         node = find_node(args)
         with watcher.lock():
-            watcher.enable(extensions, node)
+            watcher.enable(extensions, node, delay=args.delay)
     elif args.action == "disable":
         with watcher.lock():
             watcher.disable()

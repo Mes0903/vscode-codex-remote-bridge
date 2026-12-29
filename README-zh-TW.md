@@ -39,6 +39,8 @@ python3 manage.py status
 
 看到 `Auto-patch watcher: active` 後，請核對下方列出的路徑。 例如，只選 VS Code Server 時，工具就不會修改桌面版的擴充套件。 工具會透過 [systemd.path](https://www.freedesktop.org/software/systemd/man/latest/systemd.path.html) 監控所選目錄裡的 `extensions.json`，並在使用者的 systemd 服務管理程式啟動時，檢查有沒有漏掉的更新
 
+為了一次處理多筆變更，監控程式預設會先等 2 秒再檢查更新。 若要改成 5 秒之類的自訂秒數，請在主機上執行 `python3 manage.py enable --delay 5`，再用 `python3 manage.py status` 確認設定。 `--delay` 僅適用於自動更新，手動執行 `sync` 時不會套用此延遲
+
 每當 VS Code 登記新版 Codex 擴充套件時，工具就會檢查相容性、備份新版的原始檔案，並套用原本的轉接程式和啟動器。 請保留原安裝目錄和 Node.js 執行檔。 工具不會自行下載更新或重啟 VS Code。 若視窗已經載入新版擴充套件，請等工作完成後再執行 `Developer: Reload Window`
 
 若無法從 `extensions.json` 確認唯一的版本，或新版未通過檢查，工具就不會修改該份擴充套件。 你可以在主機上執行 `python3 manage.py sync --dry-run` 查看原因，或用 `journalctl --user -u vscode-codex-remote-bridge-sync.service` 查看執行紀錄
@@ -130,6 +132,9 @@ python3 manage.py restore --extension-dir "$EXTENSION_DIR" --backup-dir "$BACKUP
 - `--node` 指定 Node.js 執行檔（`install`、`enable`）
   - 安裝時會用這個 `node` 執行檔檢查修改後的 JavaScript 語法
   - 啟用監控時，工具會記住絕對路徑。 路徑變更後，請對已安裝轉接程式的擴充套件重新執行 `enable --node /path/to/node`
+- `--delay SECONDS` 指定自動檢查前的等待秒數（`enable`、互動式 `install`）
+  - 請輸入 1 到 60 之間的整數。 同一台主機上，同一位使用者監控的所有目錄共用這項設定
+  - 省略 `--delay` 時，工具會保留目前的設定。 首次啟用時預設為 2 秒
 
 - `--data-dir` 指定安裝和備份用的私人目錄（`install`）
   - 預設使用 `~/.local/share/vscode-codex-remote-bridge`

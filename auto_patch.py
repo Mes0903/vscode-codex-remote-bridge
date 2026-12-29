@@ -16,6 +16,10 @@ from installer import (
 
 UNIT = f"{PROJECT_NAME}-sync"
 HEADER = f"# Managed by {PROJECT_NAME}\n"
+DEFAULT_DELAY = 2
+MAX_DELAY = 60
+DELAY_PREFIX = "ExecStartPre=/usr/bin/sleep "
+START_LIMIT_SECONDS = 10
 
 
 def systemctl(*args):
@@ -78,6 +82,7 @@ class AutoPatch:
         self.directory = directory or config / PROJECT_NAME
         self.state = self.directory / "targets.json"
         self.units = self.directory.parent / "systemd/user"
+        self.service = self.units / (UNIT + ".service")
 
     @contextmanager
     def lock(self, extensions=()):
@@ -101,6 +106,15 @@ class AutoPatch:
         ensure(isinstance(targets, dict), f"Invalid auto-patch configuration: {self.state}")
         return targets
 
+    def configured_delay(self):
+        if self.service.exists():
+            for line in read_file(self.service).decode().splitlines():
+                if line.startswith(DELAY_PREFIX):
+                    delay = int(line.removeprefix(DELAY_PREFIX))
+                    ensure(1 <= delay <= MAX_DELAY, f"Invalid auto-patch delay in {self.service}.")
+                    return delay
+        return None
+
     def status(self):
         targets = self.targets()
         if not targets:
@@ -111,10 +125,13 @@ class AutoPatch:
         except Error:
             state = "inactive or systemd unavailable"
         print(f"Auto-patch watcher: {state}")
+        delay = self.configured_delay()
+        if delay is not None:
+            print(f"Auto-patch delay: {delay} s")
         for root in targets:
             print(f"  {root}/extensions.json")
 
-    def enable(self, extensions, node):
+    def enable(self, extensions, node, *, delay=None):
         targets = self.targets()
         for ext in extensions:
             root = ext.extensions_dir
@@ -127,7 +144,7 @@ class AutoPatch:
                 "node": node, "template": str(folder),
                 "hashes": {name: digest(read_file(folder / name)) for name in ("run", BRIDGE.name)},
             }
-        self.configure(targets, install_worker=True)
+        self.configure(targets, install_worker=True, delay=delay)
         self.sync()
 
     def disable(self, extensions=None):
@@ -138,9 +155,9 @@ class AutoPatch:
         elif extensions is None:
             print("Auto-patch already disabled.")
 
-    def configure(self, targets, install_worker=False):
+    def configure(self, targets, install_worker=False, *, delay=None):
         path_unit = self.units / (UNIT + ".path")
-        service = self.units / (UNIT + ".service")
+        service = self.service
         previous = self.state.exists()
         changes = {self.state: None, path_unit: None, service: None}
         for unit in (path_unit, service):
@@ -153,13 +170,18 @@ class AutoPatch:
                 ensure(previous or not copy.exists(), f"Refusing to overwrite {copy}.")
                 changes[copy] = read_file(Path(__file__).with_name(name)) if install_worker else None
         if targets:
+            if delay is None:
+                delay = self.configured_delay() or DEFAULT_DELAY
+            burst = max(6, START_LIMIT_SECONDS // delay + 1)
             self.units.mkdir(parents=True, exist_ok=True)
             changes[self.state] = (json.dumps(targets, indent=2) + "\n").encode()
             watch = "".join(f"PathChanged={unit_path(Path(root) / 'extensions.json')}\n"
                             for root in sorted(targets))
             changes[path_unit] = (HEADER + "[Path]\n" + watch + "\n[Install]\nWantedBy=default.target\n").encode()
             changes[service] = (
-                HEADER + "[Service]\nType=oneshot\nUMask=0077\n"
+                HEADER + f"[Unit]\nStartLimitIntervalSec={START_LIMIT_SECONDS}s\nStartLimitBurst={burst}\n\n"
+                "[Service]\nType=oneshot\nUMask=0077\n"
+                f"{DELAY_PREFIX}{delay}\n"
                 f"ExecStart={argument(Path(sys.executable))} -ESB {argument(worker)}\n"
                 "\n[Install]\nWantedBy=default.target\n"
             ).encode()
